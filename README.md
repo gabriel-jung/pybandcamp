@@ -163,7 +163,7 @@ with BandcampClient() as client:
 
 ### Errors
 
-`AlbumAPI.get` and `ArtistAPI.get` raise `NotFoundError` when a page 404s, so callers can tell a deleted release from a failed fetch; any other transport failure of a page fetch returns `None`. Search, discover and location lookups raise `FetchError` instead when their request fails or Bandcamp answers with an error, so a failure never reads as "no results". If Bandcamp answers with its bot-defence interstitial, the client raises `ChallengeError` (a `FetchError` subclass) and then fails fast for two minutes, raising the subclass `ChallengeBackoffError` without touching the network. Never treat a `ChallengeError` as a missing resource; it means "ask again later".
+`AlbumAPI.get` and `ArtistAPI.get` raise `NotFoundError` when a page 404s, so callers can tell a deleted release from a failed fetch; any other transport failure of a page fetch returns `None`. Search, discover and location lookups raise `FetchError` instead when their request fails or Bandcamp answers with an error, so a failure never reads as "no results". If Bandcamp answers with its bot-defence interstitial, the client raises `ChallengeError` (a `FetchError` subclass) and then fails fast for two minutes by default (`challenge_backoff_seconds`), raising the subclass `ChallengeBackoffError` without touching the network. Never treat a `ChallengeError` as a missing resource; it means "ask again later".
 
 ```python
 from bandcamp_explorer.core import ChallengeError, FetchError, NotFoundError
@@ -192,6 +192,10 @@ client = BandcampClient(impersonate="firefox144")
 ```
 
 `challenge_fallback_impersonate` re-sends a challenged request on another fingerprint, and `fallback_impersonate` re-checks a 404 on one. Both are off by default; `SUGGESTED_FALLBACK_IMPERSONATE` is a starting list.
+
+### Timeouts and delays
+
+`BandcampClient` also takes keyword arguments for its request `timeout` (default 15s), `rate_limit_seconds` (1.0), `crawl_delay` (5.0) and `challenge_backoff_seconds` (120); see its docstring.
 
 ## License
 

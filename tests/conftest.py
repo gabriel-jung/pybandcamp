@@ -33,6 +33,8 @@ class FakeSession:
     by_url: ClassVar[dict[str, FakeResponse]] = {}
     #: every (impersonate, url) pair requested, across all sessions.
     calls: ClassVar[list[tuple[str, str]]] = []
+    #: the timeout passed with each request, in the same order as ``calls``.
+    timeouts: ClassVar[list[float | None]] = []
 
     def __init__(self, impersonate: str):
         self.impersonate = impersonate
@@ -40,6 +42,7 @@ class FakeSession:
 
     def get(self, url, params=None, timeout=None):
         FakeSession.calls.append((self.impersonate, url))
+        FakeSession.timeouts.append(timeout)
         if url in FakeSession.by_url:
             return FakeSession.by_url[url]
         queue = FakeSession.responses.get(self.impersonate)
@@ -49,6 +52,7 @@ class FakeSession:
 
     def post(self, url, json=None, timeout=None):
         FakeSession.calls.append((self.impersonate, url))
+        FakeSession.timeouts.append(timeout)
         return FakeSession.responses[self.impersonate].pop(0)
 
     def close(self):
@@ -60,12 +64,13 @@ def fake_session(monkeypatch):
     FakeSession.responses = {}
     FakeSession.by_url = {}
     FakeSession.calls = []
+    FakeSession.timeouts = []
     monkeypatch.setattr(curl_requests, "Session", lambda impersonate=None, **kw: FakeSession(impersonate))
     return FakeSession
 
 
 def make_client(**kwargs) -> BandcampClient:
-    client = BandcampClient(**kwargs)
-    client.rate_limit_seconds = 0.0
-    client.crawl_delay = 0.0
-    return client
+    """A client with no delay between requests, unless the test passes one."""
+    kwargs.setdefault("rate_limit_seconds", 0.0)
+    kwargs.setdefault("crawl_delay", 0.0)
+    return BandcampClient(**kwargs)

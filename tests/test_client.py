@@ -127,7 +127,7 @@ def test_a_challenged_fallback_is_skipped_for_the_next_one():
 def test_a_challenged_fallback_does_not_arm_the_backoff_on_the_primary():
     """A throwaway fallback session being challenged says nothing about the
     primary. Arming the shared backoff there would turn every genuine 404 into
-    a two-minute stall for the whole client."""
+    a stall of the whole backoff window for the whole client."""
     FakeSession.responses = {
         "chrome": [FakeResponse(404), FakeResponse(200, "a later page")],
         "chrome124": [FakeResponse(200, CHALLENGE_BODY)],

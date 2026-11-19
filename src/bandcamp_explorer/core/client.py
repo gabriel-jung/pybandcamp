@@ -1,6 +1,7 @@
 """HTTP client for Bandcamp with rate limiting."""
 
 import json
+import numbers
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +21,17 @@ _HTTP_EXCEPTIONS = curl_requests.exceptions.RequestException
 _CHALLENGE_MARKERS = ("<title>Client Challenge</title>", "/_fs-ch-")
 _CHALLENGE_SCAN_BYTES = 8192
 
+# The default backoff only. A client can be built with its own
+# ``challenge_backoff_seconds``, so code that waits a backoff out should read
+# that attribute from the client it holds rather than this constant.
 CHALLENGE_BACKOFF_SECONDS = 120.0
+
+# Upper bound for every timeout and delay, about 24.8 days. libcurl takes the
+# timeout as a C long of milliseconds, which is 32 bits on Windows, so this keeps
+# the value in range on every platform. On macOS, where long is 64-bit,
+# curl_cffi accepts larger values; Windows was not tested. The same bound keeps
+# delays far inside what time.sleep accepts.
+_MAX_SECONDS = (2**31 - 1) / 1000
 
 # curl_cffi's "chrome" alias floats to the newest build it ships. It follows
 # curl_cffi releases, not Bandcamp's blocks, so it is no protection against a
@@ -162,7 +173,7 @@ class ChallengeBackoffError(ChallengeError):
         self.retry_after = retry_after
 
     def __str__(self) -> str:
-        return f"Challenge backoff active, {self.retry_after:.0f}s left (blocked: {self.url})"
+        return f"Challenge backoff active, {_format_seconds(self.retry_after)} left (blocked: {self.url})"
 
 
 @dataclass(frozen=True)
@@ -180,6 +191,50 @@ class HostRootCheck:
     gone: bool
     music_html: str | None = None
     challenged: bool = False
+
+
+def _as_seconds(name: str, value: float) -> float:
+    """Turn a number of seconds into a plain ``float``, refusing anything else.
+
+    curl_cffi only applies a timeout given as ``int`` or ``float`` and silently
+    ignores other numeric types such as ``Decimal``, which would leave the
+    request with no timeout at all. Strings and ``bool`` are refused: ``"15"``
+    is a configuration slip, and ``True`` reading as one second is never what
+    was meant.
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Number):
+        raise ValueError(f"{name} must be a number of seconds, got {value!r}")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number of seconds, got {value!r}") from None
+
+
+def _check_timeout(timeout: float) -> float:
+    """Return ``timeout`` as a float that curl_cffi can pass on to libcurl.
+
+    curl_cffi converts the timeout to whole milliseconds. libcurl treats 0 as
+    no timeout, so anything under 1 ms could hang on a stalled connection, and
+    anything above ``_MAX_SECONDS`` (infinity included) may not fit libcurl's
+    option.
+    """
+    timeout = _as_seconds("timeout", timeout)
+    if not 0.001 <= timeout <= _MAX_SECONDS:  # NaN fails both comparisons
+        raise ValueError(f"timeout must be between 0.001s and {_MAX_SECONDS:g}s, got {timeout!r}")
+    return timeout
+
+
+def _check_delay(name: str, value: float) -> float:
+    """Return a delay as a float between 0 and ``_MAX_SECONDS``."""
+    value = _as_seconds(name, value)
+    if not 0 <= value <= _MAX_SECONDS:  # NaN fails both comparisons
+        raise ValueError(f"{name} must be between 0 and {_MAX_SECONDS:g}s, got {value!r}")
+    return value
+
+
+def _format_seconds(seconds: float) -> str:
+    """Whole seconds, or two significant figures under a second so a short wait is not shown as 0s."""
+    return f"{seconds:.0f}s" if seconds >= 1 else f"{seconds:.2g}s"
 
 
 def _is_challenge(text: str) -> bool:
@@ -209,14 +264,15 @@ def _is_bare_host_root(url: str) -> bool:
 class BandcampClient:
     """HTTP client for Bandcamp with rate limiting.
 
-    Rate limits:
+    Rate limits (both configurable):
         - Normal requests: 1.0s between calls (interactive use).
         - Crawl requests: 5.0s between calls (multi-page walks, image bytes).
 
     Once a bot-defence challenge is seen, further requests fail fast for
-    ``CHALLENGE_BACKOFF_SECONDS`` rather than hammering a blocked endpoint.
-    Failing fast (instead of sleeping) keeps the backoff usable from a
-    Discord command handler, which cannot block for two minutes.
+    ``challenge_backoff_seconds`` (``CHALLENGE_BACKOFF_SECONDS`` by default)
+    rather than hammering a blocked endpoint. Failing fast (instead of
+    sleeping) keeps the backoff usable from a Discord command handler, which
+    cannot block for that long.
 
     ``impersonate`` names the fingerprint in use. It changes when a fallback is
     promoted, so read it at the time of logging rather than once at startup.
@@ -227,6 +283,11 @@ class BandcampClient:
         impersonate: str = DEFAULT_IMPERSONATE,
         fallback_impersonate: tuple[str, ...] = FALLBACK_IMPERSONATE,
         challenge_fallback_impersonate: tuple[str, ...] = CHALLENGE_FALLBACK_IMPERSONATE,
+        *,
+        timeout: float = REQUEST_TIMEOUT,
+        rate_limit_seconds: float = 1.0,
+        crawl_delay: float = 5.0,
+        challenge_backoff_seconds: float = CHALLENGE_BACKOFF_SECONDS,
     ):
         """Build a client on a chosen TLS fingerprint.
 
@@ -243,9 +304,19 @@ class BandcampClient:
                 served page counts: a 404 or an error from a fallback is never
                 returned in place of the challenge. See
                 ``SUGGESTED_FALLBACK_IMPERSONATE``. Off by default.
+            timeout: Seconds to wait for each request, a single number from
+                1 ms to about 24 days. Applies to every request the client sends, fallbacks
+                and the ``/music`` confirmation included, so one call that
+                uses them can take a multiple of it.
+            rate_limit_seconds: Minimum delay between normal requests.
+            crawl_delay: Minimum delay between ``crawl=True`` requests.
+            challenge_backoff_seconds: How long requests are refused locally
+                after a challenge, raising ``ChallengeBackoffError``.
         """
-        self.rate_limit_seconds = 1.0
-        self.crawl_delay = 5.0
+        self.timeout = _check_timeout(timeout)
+        self.rate_limit_seconds = _check_delay("rate_limit_seconds", rate_limit_seconds)
+        self.crawl_delay = _check_delay("crawl_delay", crawl_delay)
+        self.challenge_backoff_seconds = _check_delay("challenge_backoff_seconds", challenge_backoff_seconds)
         self._last_request_time = None
         self._challenge_until = 0.0
         self.impersonate = impersonate
@@ -295,7 +366,7 @@ class BandcampClient:
         self._guard_challenge_backoff(url)
         self._wait_between_requests(crawl=crawl)
         try:
-            response = self._session.get(url, params=params, timeout=REQUEST_TIMEOUT)
+            response = self._session.get(url, params=params, timeout=self.timeout)
             if response.status_code == 404:
                 logger.warning(f"Not found (404): {url}")
                 raise NotFoundError(url)
@@ -327,7 +398,7 @@ class BandcampClient:
         # as a rescue. Serve it, but keep it out of the promotion count.
         rescued = self._challenge_failover(
             url,
-            lambda session: session.get(url, params=params, timeout=REQUEST_TIMEOUT),
+            lambda session: session.get(url, params=params, timeout=self.timeout),
             crawl,
             counts=not (confirmable and _is_bare_host_root(url)),
         )
@@ -347,7 +418,7 @@ class BandcampClient:
         self._guard_challenge_backoff(url)
         self._wait_between_requests(crawl=crawl)
         try:
-            response = self._session.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+            response = self._session.post(url, json=payload, timeout=self.timeout)
             response.raise_for_status()
             text = response.text
         except _HTTP_EXCEPTIONS as e:
@@ -356,7 +427,7 @@ class BandcampClient:
             self._challenge_rescues.clear()
         else:
             text = self._challenge_failover(
-                url, lambda session: session.post(url, json=payload, timeout=REQUEST_TIMEOUT), crawl
+                url, lambda session: session.post(url, json=payload, timeout=self.timeout), crawl
             )
             if text is None:
                 self._raise_challenge(url)
@@ -373,7 +444,7 @@ class BandcampClient:
         self._guard_challenge_backoff(url)
         self._wait_between_requests(crawl=crawl)
         try:
-            response = self._session.get(url, timeout=REQUEST_TIMEOUT)
+            response = self._session.get(url, timeout=self.timeout)
             response.raise_for_status()
             return response.content
         except _HTTP_EXCEPTIONS as e:
@@ -443,8 +514,8 @@ class BandcampClient:
 
         Bypasses the challenge backoff deliberately, and must: the backoff arms
         the moment an interstitial is seen, after which every URL is refused
-        locally for two minutes, so a confirmation issued from a caller could
-        never reach the network. That is why this lives on the client. For the
+        locally for the whole backoff window, so a confirmation issued from a
+        caller could never reach the network. That is why this lives on the client. For the
         same reason a challenged ``/music`` does not arm the backoff here: the
         caller decides what the challenge means once it knows the host is live.
 
@@ -461,7 +532,7 @@ class BandcampClient:
         music_url = url.rstrip("/") + "/music"
         self._wait_between_requests(crawl=crawl)
         try:
-            response = self._session.get(music_url, timeout=REQUEST_TIMEOUT)
+            response = self._session.get(music_url, timeout=self.timeout)
         except _HTTP_EXCEPTIONS as e:
             logger.error(f"Host confirmation GET failed for {music_url}: {e}")
             return HostRootCheck(gone=False)
@@ -495,7 +566,7 @@ class BandcampClient:
             promoted = False
             try:
                 try:
-                    response = session.get(url, params=params, timeout=REQUEST_TIMEOUT)
+                    response = session.get(url, params=params, timeout=self.timeout)
                     if response.status_code == 404:
                         confirmed_by.append(name)
                         continue
@@ -506,8 +577,8 @@ class BandcampClient:
                     continue
                 # A throwaway fallback session being challenged is not evidence
                 # about the primary, so it must not arm the shared backoff: that
-                # would turn every genuine 404 into a two-minute stall for the
-                # whole client. Skip this fingerprint, keep asking the others.
+                # would turn every genuine 404 into a stall of the whole backoff
+                # window for the whole client. Skip this fingerprint, keep asking the others.
                 if _is_challenge(text):
                     logger.warning(f"Fallback {name} was challenged for {url}; trying the next one.")
                     continue
@@ -630,10 +701,10 @@ class BandcampClient:
 
     def _raise_challenge(self, url: str) -> NoReturn:
         """Start backing off and raise for a request Bandcamp challenged."""
-        self._challenge_until = time.monotonic() + CHALLENGE_BACKOFF_SECONDS
+        self._challenge_until = time.monotonic() + self.challenge_backoff_seconds
         logger.error(
             f"Bandcamp served a bot-defence challenge for {url}; "
-            f"backing off {CHALLENGE_BACKOFF_SECONDS:.0f}s."
+            f"backing off {_format_seconds(self.challenge_backoff_seconds)}."
         )
         raise ChallengeError(url)
 
